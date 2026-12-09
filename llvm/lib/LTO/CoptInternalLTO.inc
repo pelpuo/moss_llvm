@@ -20,6 +20,10 @@
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/PseudoProbe.h"
+#include "llvm/ProfileData/SampleProfReader.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
@@ -35,6 +39,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
+#include <map>
 #include <limits>
 #include <optional>
 #include <string>
@@ -1243,6 +1249,240 @@ static bool coptV2HasPerTUPreLinkMarker(const Module &M) {
 }
 
 
+// COPT speed-budget heuristic (offline evaluation hook).
+//
+// When COPT_INTERNAL_DYNCOST_FILE is set, write a TSV describing the
+// profile-weighted static cost of the final optimized module:
+//
+//   dyn_cost(f) = sum over blocks b of count(b) * sum over i in b of TTI(i)
+//
+// for TTI cost kinds RecipThroughput and Latency, together with code-size
+// cost. Each row is a (container, origin) pair: container is the function
+// whose body holds the instruction; origin is the function the instruction
+// came from, recovered from the GUID of the most recent llvm.pseudoprobe in
+// the block (inlined code keeps its callee's GUID). Instructions preceding
+// any probe in a block are attributed to the container. This lets offline
+// analysis compare per-container and per-origin attribution schemes.
+//
+// Output only; no optimization decision reads this data.
+static void coptV2WriteDynCostFile(Module &M, TargetMachine *TM,
+                                   const Twine &Tag) {
+  const std::string Path = coptV2EnvString("COPT_INTERNAL_DYNCOST_FILE");
+  if (Path.empty())
+    return;
+
+  PassBuilder PB(TM);
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+  PB.registerModuleAnalyses(MAM);
+  PB.registerCGSCCAnalyses(CGAM);
+  PB.registerFunctionAnalyses(FAM);
+  PB.registerLoopAnalyses(LAM);
+  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+  std::unordered_map<uint64_t, std::string> GuidNames;
+  if (NamedMDNode *Desc = M.getNamedMetadata("llvm.pseudo_probe_desc")) {
+    for (MDNode *N : Desc->operands()) {
+      if (N->getNumOperands() < 3)
+        continue;
+      auto *G = mdconst::dyn_extract<ConstantInt>(N->getOperand(0));
+      auto *S = dyn_cast<MDString>(N->getOperand(2));
+      if (G && S)
+        GuidNames[G->getZExtValue()] = coptV2CanonicalName(S->getString());
+    }
+  }
+
+  // Policy-invariant frequencies: flatten the sample profile into counts per
+  // (canonical function, probe index), summed over all inline contexts.
+  std::unordered_map<std::string, std::unordered_map<uint64_t, double>> Flat;
+  bool HaveProfile = false;
+  {
+    const std::string ProfPath =
+        coptV2EnvString("COPT_INTERNAL_SAMPLE_PROFILE");
+    if (!ProfPath.empty()) {
+      auto FS = vfs::getRealFileSystem();
+      auto ReaderOrErr =
+          sampleprof::SampleProfileReader::create(ProfPath, M.getContext(), *FS);
+      if (ReaderOrErr && !(*ReaderOrErr)->read()) {
+        HaveProfile = true;
+        std::function<void(const sampleprof::FunctionSamples &)> Accum =
+            [&](const sampleprof::FunctionSamples &S) {
+              auto &Dst =
+                  Flat[coptV2CanonicalName(S.getFunction().stringRef())];
+              for (const auto &BS : S.getBodySamples())
+                Dst[BS.first.LineOffset] +=
+                    static_cast<double>(BS.second.getSamples());
+              for (const auto &CS : S.getCallsiteSamples())
+                for (const auto &Callee : CS.second)
+                  Accum(Callee.second);
+            };
+        for (const auto &KV : (*ReaderOrErr)->getProfiles())
+          Accum(KV.second);
+      }
+    }
+  }
+
+  auto ProbeOrigin = [&](const PseudoProbeInst &PP, uint64_t &Unknown) {
+    const uint64_t G = PP.getFuncGuid()->getZExtValue();
+    auto It = GuidNames.find(G);
+    if (It != GuidNames.end())
+      return It->second;
+    ++Unknown;
+    return ("guid:" + Twine(G)).str();
+  };
+  auto ProbeFactor = [](const PseudoProbeInst &PP) {
+    return static_cast<double>(PP.getFactor()->getZExtValue()) /
+           static_cast<double>(PseudoProbeFullDistributionFactor);
+  };
+
+  // Pass 1: total distribution factor of every (origin, probe index) copy in
+  // the module, so a source block's profile count is conserved across its
+  // inlined/unrolled copies instead of being counted once per copy.
+  std::map<std::pair<std::string, uint64_t>, double> FactorSum;
+  uint64_t UnknownGuids = 0;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (auto *PP = dyn_cast<PseudoProbeInst>(&I))
+        FactorSum[{ProbeOrigin(*PP, UnknownGuids),
+                   PP->getIndex()->getZExtValue()}] += ProbeFactor(*PP);
+  UnknownGuids = 0;
+
+  auto ProbeCount = [&](const PseudoProbeInst &PP) {
+    uint64_t Ignored = 0;
+    std::string O = ProbeOrigin(PP, Ignored);
+    const uint64_t Idx = PP.getIndex()->getZExtValue();
+    auto FI = Flat.find(O);
+    if (FI == Flat.end())
+      return 0.0;
+    auto CI = FI->second.find(Idx);
+    if (CI == FI->second.end())
+      return 0.0;
+    const double Sum = FactorSum[{O, Idx}];
+    return Sum > 0.0 ? CI->second * ProbeFactor(PP) / Sum : 0.0;
+  };
+
+  struct Acc {
+    double Tput = 0.0, Lat = 0.0, Size = 0.0;
+    double TputProbe = 0.0, LatProbe = 0.0;
+    // Profile-weighted count of real calls (not intrinsics or inline asm).
+    // IR-level TTI cost treats a call as nearly free, so call overhead that
+    // inlining removes is invisible without this term.
+    double CallsProbe = 0.0;
+    uint64_t Instrs = 0;
+  };
+  struct FuncRow {
+    double EntryCount = 0.0;
+    std::map<std::string, Acc> ByOrigin;
+  };
+  std::map<std::string, FuncRow> Rows;
+  uint64_t ProbedBlocks = 0, UnprobedBlocks = 0;
+
+  auto Cost = [](InstructionCost C) {
+    return C.isValid() ? std::max(0.0, static_cast<double>(C.getValue()))
+                       : 1.0;
+  };
+
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    const std::string Container = coptV2CanonicalName(F.getName());
+    auto &TTI = FAM.getResult<TargetIRAnalysis>(F);
+    auto &BFI = FAM.getResult<BlockFrequencyAnalysis>(F);
+    FuncRow &Row = Rows[Container];
+    if (auto C = BFI.getBlockProfileCount(&F.getEntryBlock(),
+                                          /*AllowSynthetic=*/true))
+      Row.EntryCount += static_cast<double>(*C);
+
+    // Probe-derived block counts; unprobed blocks are scaled from BFI's
+    // relative frequency using this function's probed blocks.
+    std::unordered_map<const BasicBlock *, double> ProbeBlockCount;
+    double SumCount = 0.0, SumRel = 0.0;
+    for (BasicBlock &BB : F) {
+      bool Probed = false;
+      double C = 0.0;
+      for (Instruction &I : BB)
+        if (auto *PP = dyn_cast<PseudoProbeInst>(&I)) {
+          Probed = true;
+          C = std::max(C, ProbeCount(*PP));
+        }
+      if (!Probed)
+        continue;
+      ProbeBlockCount[&BB] = C;
+      SumCount += C;
+      SumRel += (static_cast<double>(BFI.getBlockFreq(&BB).getFrequency()) / std::max<double>(1.0, static_cast<double>(BFI.getEntryFreq().getFrequency())));
+    }
+    const double Scale = SumRel > 0.0 ? SumCount / SumRel : 0.0;
+
+    for (BasicBlock &BB : F) {
+      double Count = 0.0;
+      if (auto C = BFI.getBlockProfileCount(&BB, /*AllowSynthetic=*/true))
+        Count = static_cast<double>(*C);
+      double PCount;
+      auto PI = ProbeBlockCount.find(&BB);
+      if (PI != ProbeBlockCount.end()) {
+        PCount = PI->second;
+        ++ProbedBlocks;
+      } else {
+        PCount = Scale * (static_cast<double>(BFI.getBlockFreq(&BB).getFrequency()) / std::max<double>(1.0, static_cast<double>(BFI.getEntryFreq().getFrequency())));
+        ++UnprobedBlocks;
+      }
+      std::string Origin = Container;
+      for (Instruction &I : BB) {
+        if (auto *PP = dyn_cast<PseudoProbeInst>(&I)) {
+          Origin = ProbeOrigin(*PP, UnknownGuids);
+          continue;
+        }
+        if (I.isDebugOrPseudoInst())
+          continue;
+        const double Tp = Cost(TTI.getInstructionCost(
+            &I, TargetTransformInfo::TCK_RecipThroughput));
+        const double La = Cost(
+            TTI.getInstructionCost(&I, TargetTransformInfo::TCK_Latency));
+        Acc &A = Row.ByOrigin[Origin];
+        A.Tput += Count * Tp;
+        A.Lat += Count * La;
+        A.TputProbe += PCount * Tp;
+        A.LatProbe += PCount * La;
+        if (auto *CB = dyn_cast<CallBase>(&I))
+          if (!isa<IntrinsicInst>(CB) && !CB->isInlineAsm())
+            A.CallsProbe += PCount;
+        A.Size += Cost(TTI.getInstructionCost(
+            &I, TargetTransformInfo::TCK_CodeSize));
+        ++A.Instrs;
+      }
+    }
+  }
+
+  std::error_code EC;
+  raw_fd_ostream OS(Path, EC, sys::fs::OF_Text);
+  if (EC)
+    report_fatal_error(Twine("COPT-INTERNAL: cannot write dyncost file ") +
+                       Path + ": " + EC.message());
+  OS << "# copt-dyncost v2 tag=" << Tag.str()
+     << " module=" << M.getModuleIdentifier()
+     << " probe_descs=" << GuidNames.size()
+     << " unknown_guid_probes=" << UnknownGuids
+     << " profile_loaded=" << (HaveProfile ? 1 : 0)
+     << " profile_functions=" << Flat.size()
+     << " probed_blocks=" << ProbedBlocks
+     << " unprobed_blocks=" << UnprobedBlocks << "\n";
+  OS << "container\torigin\tentry_count\tdyn_tput\tdyn_lat\tsize_cost"
+        "\tinstrs\tdyn_tput_probe\tdyn_lat_probe\tdyn_calls_probe\n";
+  for (const auto &KV : Rows)
+    for (const auto &OKV : KV.second.ByOrigin)
+      OS << KV.first << '\t' << OKV.first << '\t'
+         << formatv("{0:f1}", KV.second.EntryCount) << '\t'
+         << formatv("{0:f1}", OKV.second.Tput) << '\t'
+         << formatv("{0:f1}", OKV.second.Lat) << '\t'
+         << formatv("{0:f1}", OKV.second.Size) << '\t'
+         << OKV.second.Instrs << '\t'
+         << formatv("{0:f3}", OKV.second.TputProbe) << '\t'
+         << formatv("{0:f3}", OKV.second.LatProbe) << '\t'
+         << formatv("{0:f3}", OKV.second.CallsProbe) << '\n';
+}
+
 static void coptV2WriteForcedEndpointReport(const CoptV2Options &O,
                                             CoptV2Policy P,
                                             const Module &Mod) {
@@ -1616,6 +1856,9 @@ static void runNewPMPasses(const Config &Conf, Module &Mod, TargetMachine *TM,
                        ExportSummary, ImportSummary);
 #endif
     CoptNativePolicy::get().clearInternalRegionPlan();
+    coptV2WriteDynCostFile(Mod, TM,
+                           Twine("forced-") +
+                               coptV2PolicyName(*O.ForcePolicy));
     coptV2WriteForcedEndpointReport(O, *O.ForcePolicy, Mod);
     coptV2ClearPolicyContext();
     return;
@@ -1717,6 +1960,7 @@ static void runNewPMPasses(const Config &Conf, Module &Mod, TargetMachine *TM,
     runNewPMPassesOnce(Conf, Mod, TM, /*OptLevel=*/2,
                        /*IsThinLTO=*/false, ExportSummary, ImportSummary);
 #endif
+    coptV2WriteDynCostFile(Mod, TM, "per-tu-selected");
 
     CoptV2Endpoint EmptyOz, EmptyOs, EmptyO2;
     EmptyOz.Policy = CoptV2Policy::Oz;
